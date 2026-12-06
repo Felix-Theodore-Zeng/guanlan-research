@@ -17,6 +17,9 @@ import { PersonalSync } from './personal-sync.js';
 import { drawingScope, stableJSON } from './sync-protocol.js';
 import { mountSyncSettings } from './sync-settings.js';
 import { readWebSession, mountWebSession } from './web-session.js';
+import { mountHistoryReplay } from './history-replay.js';
+import { captureResearchTemplate, chinaDate, comparisonIdentity, comparisonSource, findFixedComparisonTime } from './research-workspace.js';
+import { showResearchTemplates } from './research-templates.js';
 
 let personalSync=null,appReady=false,applyingShared=false,pointerBusy=false,sharedPending=false;
 const TOOL_CATALOG=[...CORE_CATALOG,...(globalThis.VelaExtras?.catalog||[]).map(t=>({...t,groupZh:CORE_CATALOG.find(c=>c.group===t.group)?.groupZh||t.group}))];
@@ -89,6 +92,7 @@ try {
 }catch{}
 let chartInstances=[],focusIndex=null,workspaceLayout=null,autoSaveTimer;
 let aiResearch=null;
+let openHistoryReplay, templateUndo=null, pendingTemplateIndicators=null;
 const themeController=new ThemeController({onChange:()=>{chartInstances.forEach(chart=>chart.applyTheme());}});
 function ensurePanel(id){if(workspaceLayout&&!workspaceLayout.getState().layouts[state.workspace].panels[id])workspaceLayout.togglePanel(id);}
 let tool='cursor', magnet=false, bottomTab='notes', toastTimer, researchRequest=0, currentResearch=null, currentQuestion='', currentContext=null;
@@ -150,10 +154,17 @@ async function loadProviderBars(asset,tf,range={},source='auto'){
 }
 function updateComparisonStatus(index,c,instance=chartInstances[index]){
   const note=$(`[data-chart-index="${index}"] .legend-note`);if(!note)return;
-  const failures=c.comparisons.map(id=>({id,data:getSnapshot(id,c.timeframe)})).filter(x=>!x.data?.bars?.length||x.data.error);
+  const failures=c.comparisons.map(id=>({id,data:getSnapshot(id,c.timeframe,comparisonSource(c,id))})).filter(x=>!x.data?.bars?.length||x.data.error);
   const comparison=instance?.getComparisonStatus?.();
   const reason={'missing-history':'等待全部品种的真实行情','no-common-range':'品种历史范围没有交集','outside-common-range':'当前视图超出共同历史范围，请点击全部','no-observations-in-view':'当前范围缺少实际交易数据','invalid-baseline':'没有有效比较基准','comparison-renderer-unavailable':'当前图表无法绘制比较','requested-range-unavailable':'该范围没有足够共同历史，请点击全部'}[comparison?.reason]||'当前范围无法比较';
-  note.textContent=failures.length?failures.map(x=>`${assetById(x.id).symbol} ${x.data?.bars?.length?'缓存，刷新失败':'未显示，行情未取得'}`).join('；'):comparison?.active&&!comparison.comparable?reason:'主图保留价格与蜡烛 · 叠加线按基准等比例缩放';
+  if (comparison?.reason==='fixed-baseline-unavailable') {
+    note.textContent='定基点或原行情来源未取得 · 请重新核对日期和来源';
+  } else if (comparison?.comparable && c.fixedComparison) {
+    const values=comparison.bases.map(base=>`${base.symbol} ${base.value===null?'缺数':base.value.toFixed(2)}`);
+    note.textContent=[`${formatTime(c.fixedComparison.time/1000)} 定基 100`,...values,...failures.map(x=>`${assetById(x.id).symbol} 缓存`)].join(' · ');
+  } else {
+    note.textContent=failures.length?failures.map(x=>`${assetById(x.id).symbol} ${x.data?.bars?.length?'缓存，刷新失败':'未显示，行情未取得'}`).join('；'):comparison?.active&&!comparison.comparable?reason:'主图保留价格与蜡烛 · 叠加线按基准等比例缩放';
+  }
   note.title=comparison?.bases?.length?`${comparison.timeAxisNote||''}；`+comparison.bases.map(base=>`${base.symbol} 基准 ${formatTime(base.time/1000)} · ${formatPrice(base.assetId,base.price)} · ${base.count} 个真实点`).join('；'):'各市场开市时段不同。点击来源可查看每个品种的实际历史范围和更新时间。';
 }
 function updateCardFeed(index,c){
@@ -167,18 +178,24 @@ function updateCardFeed(index,c){
   const msg=$('.chart-feed-message',card);msg.hidden=Boolean(r?.bars?.length);if(!msg.hidden)msg.innerHTML=r?.error?`${escapeHTML(r.error)}<button data-retry-feed="${index}">重试</button>`:'加载真实行情…';
 }
 async function loadChartData(index,instance,c,force=false){
-  if(!instance||instance.loadingData)return;instance.loadingData=true;
+  if(!instance||instance.loadingData||$('#replay-dialog').open)return;instance.loadingData=true;
   try{
-    const results=await Promise.allSettled([fetchBars(c.assetId,c.timeframe,{source:c.source||'auto',force}),...c.comparisons.map(id=>fetchBars(id,c.timeframe,{force}))]);
-    if(instance.destroyed||chartInstances[index]!==instance)return;
+    const results=await Promise.allSettled([fetchBars(c.assetId,c.timeframe,{source:c.source||'auto',force}),...c.comparisons.map(id=>fetchBars(id,c.timeframe,{source:comparisonSource(c,id),force}))]);
+    if(instance.destroyed||chartInstances[index]!==instance||$('#replay-dialog').open)return;
     const main=getSnapshot(c.assetId,c.timeframe,c.source||'auto');
-    if(main?.bars?.length){instance.update({bars:main.bars,sourceData:main,comparisons:c.comparisons.map(id=>({asset:assetById(id),bars:getBars(id,c.timeframe),sourceData:getSnapshot(id,c.timeframe)}))});}
+    if(main?.bars?.length){instance.update({bars:main.bars,sourceData:main,comparisons:comparisonData(c)});}
     updateCardFeed(index,c);updateRangeControls();renderRibbon();renderWatchlist();if(bottomTab==='sources')renderBottom();
     const failures=results.filter(r=>r.status==='rejected');$('.watchlist-foot>span:nth-child(2)').textContent=failures.length?'部分来源请求失败 · 查看数据来源':'真实报价 · 延迟依来源';
   }finally{instance.loadingData=false;}
 }
 async function refreshMarket(force=false){await Promise.allSettled(visibleIndices().map(index=>loadChartData(index,chartInstances[index],{...configs()[index],comparisons:[...configs()[index].comparisons]},force)));}
-async function refreshWatchlist(){await Promise.allSettled(ASSETS.filter(a=>!a.unavailable).map(a=>fetchBars(a.id,'1d',{limit:64})));renderRibbon();renderWatchlist();}
+async function refreshWatchlist(){await Promise.allSettled(ASSETS.filter(a=>!a.unavailable).map(a=>fetchBars(a.id,'1d',{limit:64,source:comparisonSource(null,a.id)})));renderRibbon();renderWatchlist();}
+function comparisonData(c){
+  return c.comparisons.map(id=>{
+    const source=comparisonSource(c,id);
+    return {asset:assetById(id),bars:getBars(id,c.timeframe,source),sourceData:getSnapshot(id,c.timeframe,source)};
+  });
+}
 function renderCharts(){
   if(!state.nativeStates||typeof state.nativeStates!=='object'||Array.isArray(state.nativeStates))state.nativeStates={};
   // Each outgoing instance saves through the key captured when it was created;
@@ -190,6 +207,7 @@ function renderCharts(){
   $('#chart-grid').innerHTML=indices.map(index=>cardMarkup(configs()[index],index)).join('');
   indices.forEach(index=>{
     const c=configs()[index],key=drawingKey(index),workspaceName=state.workspace;
+    const templateIndicators=pendingTemplateIndicators?.[index];
     const scope=drawingScope(c.assetId,c.timeframe,c.source||'auto');
     if(personalSync)state.drawings[key]=personalSync.drawings(scope);
     const storedNative=state.nativeStates[key];
@@ -205,13 +223,13 @@ function renderCharts(){
       if(drawingDocument)state.drawings[key]=drawingDocument;
       if(changed&&notify)dirty();
     };
-    const instance=new ChartSurface($(`#chart-surface-${index}`),{asset:assetById(c.assetId),bars:getBars(c.assetId,c.timeframe,c.source||'auto'),sourceData:getSnapshot(c.assetId,c.timeframe,c.source||'auto'),loadBars:(id,tf,range)=>loadProviderBars(id,tf,range,id===c.assetId?(c.source||'auto'):'auto'),comparisons:c.comparisons.map(id=>({asset:assetById(id),bars:getBars(id,c.timeframe,'auto'),sourceData:getSnapshot(id,c.timeframe,'auto')})),mode:state.workspace==='compare'?'compare':'candles',timeframe:c.timeframe,tool:index===state.active?tool:'cursor',magnet,showMA:c.showMA,nativeState,
+    const instance=new ChartSurface($(`#chart-surface-${index}`),{asset:assetById(c.assetId),bars:getBars(c.assetId,c.timeframe,c.source||'auto'),sourceData:getSnapshot(c.assetId,c.timeframe,c.source||'auto'),loadBars:(id,tf,range)=>loadProviderBars(id,tf,range,id===c.assetId?(c.source||'auto'):comparisonSource(c,id)),comparisons:comparisonData(c),fixedComparison:c.fixedComparison,mode:state.workspace==='compare'?'compare':'candles',timeframe:c.timeframe,tool:index===state.active?tool:'cursor',magnet,showMA:c.showMA,nativeState,
       onCrosshair:(x,point)=>{if(state.sync)chartInstances.forEach((other,i)=>{if(i!==index){if(other.setCrosshairTime&&point?.time!=null)other.setCrosshairTime(point.time);else if(x===null)other.setCrosshair(null);else other.setCrosshair(x);}});},
       onDrawing:()=>{saveNative(instance.getNativeState(),{notify:false});const document=instance.getDrawings();state.drawings[key]=document;if(personalSync&&!applyingShared){void personalSync.setDrawings(scope,document,{previous:instance.syncDocument,baseRevs:instance.syncRevs}).catch(e=>toast(e.message));instance.syncDocument=structuredClone(document);sharedPending=true;if(!pointerBusy)queueMicrotask(applyShared);}dirty();},
       onStateChange:saveNative,
       onComparisonChange:()=>{if(workspaceName===state.workspace)updateComparisonStatus(index,c);},
       onViewportChange:()=>{if(workspaceName===state.workspace){maybeLoadHistory(index,instance,c);if(index===state.active)updateRangeControls(true);updateComparisonStatus(index,c);}},
-      onReady:()=>{installChartAlerts(instance,c);installRangeAI(instance,c);},
+      onReady:()=>{if(templateIndicators)instance.applyTemplateIndicators(templateIndicators);installChartAlerts(instance,c);installRangeAI(instance,c);},
       onSelect:()=>{}, onToolChange:name=>{if(workspaceName===state.workspace&&index===state.active){tool=name;$('#tool-hint').textContent=name==='cursor'?'滚轮缩放 · 拖动平移':(TOOL_CATALOG.find(t=>t.type===name)?.labelZh||name);}}
     });
     // A complete Vela state already owns drawings, native studies and viewport.
@@ -236,18 +254,20 @@ function renderCharts(){
 }
 function updateNativeToolbar(){chartInstances.forEach((chart,index)=>chart.setToolbarVisible?.(index===state.active&&(!workspaceLayout||workspaceLayout.getState().layouts[state.workspace].panels.drawingToolbar)));}
 function selectChart(index){if(index===state.active)return;chartInstances[state.active]?.cancelDrawing?.();state.active=index;$$('[data-chart-index]').forEach(el=>{const i=Number(el.dataset.chartIndex);el.classList.toggle('selected',i===index);el.setAttribute('aria-label',`${assetById(configs()[i].assetId).name}图表${i===index?'，活动图':''}`);});chartInstances.forEach((c,i)=>c.update({tool:i===index?tool:'cursor'}));updateControls(true);updateNativeToolbar();dirty();}
-function selectAsset(id){const c=activeConfig(),asset=assetById(id);if(c.source!=='auto'&&!asset.sources?.some(s=>s.id===c.source))c.source='auto';c.assetId=id;c.comparisons=c.comparisons.filter(x=>x!==id);dirty();renderCharts();closeDialog('symbol-dialog');}
+function selectAsset(id){const c=activeConfig(),asset=assetById(id);if(c.source==='auto'||!asset.sources?.some(s=>s.id===c.source))c.source=comparisonSource(null,id);if(c.assetId!==id)c.fixedComparison=null;c.assetId=id;c.comparisons=c.comparisons.filter(x=>x!==id);dirty();renderCharts();closeDialog('symbol-dialog');}
 function switchWorkspace(name){focusIndex=null;state.workspace=name;state.active=0;setTool('cursor');renderCharts();dirty();}
 function toggleFocus(index){if(state.workspace!=='global'||(focusIndex===null&&state.layout===1))return;focusIndex=focusIndex===null?index:null;state.active=index;renderCharts();}
 function setTool(name){tool=name;$$('[data-tool]').forEach(b=>b.classList.toggle('active',b.dataset.tool===tool));chartInstances.forEach((c,i)=>c.update({tool:i===state.active?tool:'cursor'}));$('#tool-hint').textContent=({cursor:'滚轮缩放 · 点击图表切换活动图',trend:'依次点击两个点绘制趋势线 · Esc 取消',horizontal:'点击价格位置绘制水平线 · Esc 取消',rect:'依次点击两个对角点绘制区域 · Esc 取消',measure:'依次点击起点与终点，测量涨跌幅'}[tool]||TOOL_CATALOG.find(t=>t.type===tool)?.labelZh||tool);}
 function showDialog(id){$( `#${id}`).showModal();}
 function closeDialog(id){$(`#${id}`).close();}
-let symbolPicker=null,comparisonPicker=null;
-function addComparisonAsset(item){
+let symbolPicker=null,comparisonPicker=null,comparisonRequest=0;
+function addComparisonAsset(item,provider){
  if(item.id===activeConfig().assetId)throw Error('该品种已是主图');
  const existing=$('#compare-options input[value="'+item.id+'"]');
- if(existing)existing.checked=true;
- else $('#compare-options').insertAdjacentHTML('beforeend',`<label class="compare-option"><input type="checkbox" checked value="${item.id}"/><span>${escapeHTML(item.name)}<small>${escapeHTML(item.symbol)} · ${escapeHTML(item.exchange)}</small></span></label>`);
+ if(!existing)$('#compare-options').insertAdjacentHTML('beforeend',`<label class="compare-option"><input type="checkbox" value="${item.id}"/><span>${escapeHTML(item.name)}<small>${escapeHTML(item.symbol)} · ${escapeHTML(item.exchange)}</small></span></label>`);
+ const option=existing||$('#compare-options input[value="'+item.id+'"]');
+ option.checked=true;
+ if(provider!=='local')option.dataset.source=provider;
  updateComparisonCount();
 }
 async function chooseSearchAsset(result,{signal},comparison){
@@ -258,7 +278,7 @@ async function chooseSearchAsset(result,{signal},comparison){
   item=rememberSearchAsset(item);
  }
  signal.throwIfAborted();if(!dialog.open||target!==activeConfig())return;
- if(comparison){addComparisonAsset(item);return '已加入待叠加列表，点击应用保存。';}
+ if(comparison){addComparisonAsset(item,result.provider);return '已加入待叠加列表，点击应用保存。';}
  selectAsset(item.id);
 }
 function openSymbols(){
@@ -268,11 +288,41 @@ function openSymbols(){
 }
 function openComparison(){
  comparisonPicker?.destroy();const c=activeConfig(),a=assetById(c.assetId);$('#compare-base').textContent=`主图品种 ${a.name} · ${a.symbol}`;
- $('#compare-options').innerHTML=ASSETS.filter(x=>!x.unavailable&&x.id!==a.id).map(x=>`<label class="compare-option"><input type="checkbox" value="${x.id}" ${c.comparisons.includes(x.id)?'checked':''}/><span>${escapeHTML(x.name)}<small>${escapeHTML(x.symbol)} · ${escapeHTML(x.market)}</small></span></label>`).join('');
+ $('#compare-options').innerHTML=ASSETS.filter(x=>(!x.unavailable||c.comparisons.includes(x.id))&&x.id!==a.id).map(x=>`<label class="compare-option"><input type="checkbox" value="${x.id}" data-source="${escapeHTML(comparisonSource(c,x.id))}" ${c.comparisons.includes(x.id)?'checked':''}/><span>${escapeHTML(x.name)}<small>${escapeHTML(x.symbol)} · ${escapeHTML(x.market)}</small></span></label>`).join('');
+ $('#compare-mode').value=c.fixedComparison?'fixed':'visible';
+ const date=$('#compare-date'),recent=chartInstances[state.active]?.options.bars.at(-2);
+ date.disabled=!c.fixedComparison;date.value=c.fixedComparison?.date||(recent?chinaDate(recent.time):'');
+ $('#compare-error').textContent='';
+ $('#apply-comparison').disabled=false;
  comparisonPicker=mountSymbolSearch($('#compare-search-panel'),{inputId:'compare-search',getAssets:()=>ASSETS,exclude:()=>[a.id,...$$('#compare-options input:checked').map(i=>i.value)],onSelect:(result,context)=>chooseSearchAsset(result,context,true)});
  mountSymbolEntry($('#compare-add-symbol'),true);updateComparisonCount();showDialog('compare-dialog');comparisonPicker.focus();
 }
 function updateComparisonCount(){const count=$$('#compare-options input:checked').length;$('#comparison-count').textContent=`已选 ${count} 个比较品种`;}
+async function applyComparison(){
+ const c=activeConfig(),dialog=$('#compare-dialog'),button=$('#apply-comparison'),error=$('#compare-error');
+ const request=++comparisonRequest;
+ const choices=$$('#compare-options input:checked');
+ const comparisons=choices.map(input=>input.value);
+ const sources=Object.fromEntries(choices.map(input=>[input.value,input.dataset.source||'auto']));
+ let fixedComparison=null;
+ button.disabled=true;error.textContent='';
+ try {
+   if(comparisons.length&&$('#compare-mode').value==='fixed'){
+     const date=$('#compare-date').value;
+     if(!date)throw Error('请选择定基日期');
+     const ids=[c.assetId,...comparisons];
+     const snapshots=await Promise.all(ids.map((id,index)=>fetchBars(id,c.timeframe,{source:index?sources[id]:(c.source||'auto')})));
+     if(!dialog.open||c!==activeConfig()||request!==comparisonRequest)return;
+     const time=findFixedComparisonTime(snapshots.map(snapshot=>snapshot.bars),date);
+     const identities=snapshots.map((snapshot,index)=>comparisonIdentity(ids[index],snapshot.source));
+     if(time===null||identities.includes(null))throw Error('该日期的已加载范围内没有所有品种共同的有效 K 线。请核对数据来源，或补载历史后重试。');
+     fixedComparison={date,time,identities};
+   }
+   Object.assign(c,{comparisons,comparisonSources:sources,fixedComparison});
+   closeDialog('compare-dialog');dirty();renderCharts();
+ } catch(problem) {if(dialog.open&&request===comparisonRequest)error.textContent=problem.message;}
+ finally {if(request===comparisonRequest)button.disabled=false;}
+}
 function openAllTools(){
   const available=chartInstances[state.active].getToolCatalog();
   openUtility(`绘图工具 · ${available.length}`, '', '<input id="tool-search" class="tool-search" placeholder="搜索名称，例如斐波那契、ABC、圆弧" aria-label="搜索绘图工具"/><div class="tool-catalog" id="tool-catalog"></div>');
@@ -281,12 +331,57 @@ function openAllTools(){
 }
 let utilityCleanup=()=>{};
 function openUtility(title,eyebrow,html){utilityCleanup();utilityCleanup=()=>{};$('#utility-title').textContent=title;$('#utility-eyebrow').textContent=eyebrow;$('#utility-content').innerHTML=html;showDialog('utility-dialog');}
+function currentResearchTemplate(){
+  chartInstances.forEach(chart=>chart.flushState());
+  const entries=configs().map((_,index)=>{
+    const study=state.nativeStates?.[drawingKey(index)]?.workspace?.charts?.[0]?.indicators;
+    return [index,{manifest:[],natives:(study?.natives||[]).filter(item=>
+      !['compare','host-calendar-compare'].includes(typeof item==='string'?item:item.type)
+    )}];
+  });
+  return {...captureResearchTemplate(state,Object.fromEntries(entries)),focusIndex};
+}
+function loadResearchTemplate(template){
+  if(template?.version!==1)throw Error('研究模板版本无法读取');
+  const {workspace,layout,active,global,compare,panelLayout,indicators}=structuredClone(template);
+  Object.assign(state,{workspace,layout,active,global,compare,panelLayout});
+  focusIndex=template.focusIndex??null;
+  workspaceLayout?.setState(panelLayout);
+  pendingTemplateIndicators=indicators;
+  try {renderCharts();} finally {pendingTemplateIndicators=null;}
+  dirty();
+}
+function openResearchTemplates(){
+  if(!appReady)throw Error('工作区尚未就绪');
+  showResearchTemplates({
+    openUtility,toast,capture:currentResearchTemplate,hasUndo:()=>Boolean(templateUndo),
+    apply:template=>{
+      const previous=currentResearchTemplate();
+      loadResearchTemplate(template);
+      templateUndo=previous;
+    },
+    undo:()=>{
+      if(!templateUndo)return;
+      loadResearchTemplate(templateUndo);
+      templateUndo=null;
+    },
+    addRSI:()=>{
+      const chart=chartInstances[state.active]?.chart;
+      if(!chart)throw Error('当前图表尚未加载');
+      if(chart.indicators().some(indicator=>indicator.nativeType==='rsi'))throw Error('当前图表已有 RSI 指标');
+      const previous=currentResearchTemplate();
+      chart.addNativeIndicator('rsi',{inputs:{length:14,source:'Close'}});
+      templateUndo=previous;
+      dirty();
+    },
+  });
+}
 function renderBottom(){
   $$('[data-bottom]').forEach(b=>b.classList.toggle('active',b.dataset.bottom===bottomTab));
   $('#note-count').textContent=state.notes.length;$('#notes-tab-count').textContent=state.notes.length;
   if(bottomTab==='notes')$('#bottom-content').innerHTML=`<div class="note-list"><button class="note-card" id="new-note"><b>＋ 新建笔记</b></button>${state.notes.map((n,i)=>`<button class="note-card" data-note="${i}"><b>${escapeHTML(n.title)}</b><small>${escapeHTML(n.symbols)} · ${escapeHTML(n.time)}</small></button>`).join('')}</div>`;
   if(bottomTab==='sources'){
-    const entries=new Map();for(const index of visibleIndices()){const c=configs()[index];for(const assetId of [c.assetId,...c.comparisons]){const source=assetId===c.assetId?(c.source||'auto'):'auto';entries.set(`${assetId}:${c.timeframe}:${source}`,{assetId,timeframe:c.timeframe,source});}}
+    const entries=new Map();for(const index of visibleIndices()){const c=configs()[index];for(const assetId of [c.assetId,...c.comparisons]){const source=assetId===c.assetId?(c.source||'auto'):comparisonSource(c,assetId);entries.set(`${assetId}:${c.timeframe}:${source}`,{assetId,timeframe:c.timeframe,source});}}
     $('#bottom-content').innerHTML=`<div class="source-list">${[...entries.values()].map(c=>{const r=getSnapshot(c.assetId,c.timeframe,c.source);return `<div class="source-item"><strong>${escapeHTML(assetById(c.assetId).name)} · ${escapeHTML(r?.source?.name||'未连接')}</strong>${escapeHTML(r?.source?.symbol||'')} · ${c.timeframe}<br>行情 ${formatTime(r?.asOf)} · 获取 ${formatTime(r?.fetchedAt)}<br>${r?.bars?.length?`${r.bars.length} 根 · ${formatTime(r.bars[0].time)} 至 ${formatTime(r.bars.at(-1).time)}<br>`:''}${escapeHTML(r?.error||r?.delay?.label||'等待响应')}${(r?.warnings||[]).map(w=>`<br>${escapeHTML(w)}`).join('')}</div>`;}).join('')}</div>`;
   }
 }
@@ -305,7 +400,11 @@ async function runResearch(prompt){
   if(request!==researchRequest)return;
   try{
     const assets=/当前图表/.test(prompt)?[context.activeAsset]:context.assets;
-    const data=await Promise.all(assets.map(async a=>{const c=configs().find(c=>c.assetId===a.id);try{return [a.id,await fetchBars(a.id,context.timeframe,{source:c?.source||'auto'})];}catch{return [a.id,getSnapshot(a.id,context.timeframe,c?.source||'auto')];}}));
+    const data=await Promise.all(assets.map(async a=>{
+      const c=[activeConfig(),...configs()].find(item=>item.timeframe===context.timeframe&&(item.assetId===a.id||item.comparisons.includes(a.id)));
+      const source=c?.assetId===a.id?(c.source||'auto'):comparisonSource(c,a.id);
+      try{return [a.id,await fetchBars(a.id,context.timeframe,{source})];}catch{return [a.id,getSnapshot(a.id,context.timeframe,source)];}
+    }));
     if(request!==researchRequest)return;
     currentResearch=generateResearch({assets,timeframe:context.timeframe,snapshots:Object.fromEntries(data)});
     const r=currentResearch;
@@ -469,7 +568,7 @@ function showResearchTab(tab){
 }
 async function getAIContext({signal}={}){
   signal?.throwIfAborted();
-  const requests=visibleIndices().flatMap(index=>{const c=configs()[index];return [{asset:c.assetId,timeframe:c.timeframe,source:c.source||'auto'},...c.comparisons.map(asset=>({asset,timeframe:c.timeframe,source:'auto'}))];});
+  const requests=visibleIndices().flatMap(index=>{const c=configs()[index];return [{asset:c.assetId,timeframe:c.timeframe,source:c.source||'auto'},...c.comparisons.map(asset=>({asset,timeframe:c.timeframe,source:comparisonSource(c,asset)}))];});
   const distinct=[...new Map(requests.map(r=>[`${r.source}:${r.asset}:${r.timeframe}`,r])).values()];
   const pending=Promise.all(distinct.map(async r=>{
     const asset=assetById(r.asset);let data,error;
@@ -493,7 +592,7 @@ document.addEventListener('click',e=>{
   if(b.dataset.close)closeDialog(b.dataset.close);
   if(b.dataset.selectAsset)selectAsset(b.dataset.selectAsset);
   if(b.dataset.workspace)switchWorkspace(b.dataset.workspace);
-  if(b.dataset.timeframe){activeConfig().timeframe=b.dataset.timeframe;dirty();renderCharts();}
+  if(b.dataset.timeframe){const c=activeConfig();if(c.timeframe!==b.dataset.timeframe)c.fixedComparison=null;c.timeframe=b.dataset.timeframe;dirty();renderCharts();}
   if(b.dataset.tool)setTool(b.dataset.tool);
   if(b.dataset.pickTool){closeDialog('utility-dialog');setTool(b.dataset.pickTool);}
   if(b.dataset.layout){if(state.workspace==='compare')switchWorkspace('global');focusIndex=null;state.layout=Number(b.dataset.layout);state.active=0;$('#layout-menu').hidden=true;$('#layout-button').setAttribute('aria-expanded','false');dirty();renderCharts();}
@@ -504,7 +603,7 @@ document.addEventListener('click',e=>{
   if(b.dataset.focusChart!=null)toggleFocus(Number(b.dataset.focusChart));
   if(b.dataset.loadHistory!=null){const i=Number(b.dataset.loadHistory);void loadChartHistory(i,chartInstances[i],configs()[i]);}
   if(b.dataset.rangeAi!=null){const i=Number(b.dataset.rangeAi);selectChart(i);setTool('airange');toast('在图上依次点击区间起点和终点，完成后自动分析；Esc 取消');}
-  if(b.dataset.removeComparison){const c=configs()[Number(b.dataset.card)];c.comparisons=c.comparisons.filter(id=>id!==b.dataset.removeComparison);dirty();renderCharts();}
+  if(b.dataset.removeComparison){const c=configs()[Number(b.dataset.card)];c.comparisons=c.comparisons.filter(id=>id!==b.dataset.removeComparison);c.fixedComparison=null;dirty();renderCharts();}
   if(b.dataset.bottom)showBottom(b.dataset.bottom);
   if(b.dataset.prompt!=null)runResearch(prompts[Number(b.dataset.prompt)].prompt);
   if(b.dataset.note!=null)openNote(Number(b.dataset.note));
@@ -514,6 +613,8 @@ document.addEventListener('click',e=>{
 
   const handlers={
     'open-symbol':openSymbols,'watch-add':openSymbols,'view-all-markets':openSymbols,'open-comparison':openComparison,
+    'open-replay':()=>{try{openHistoryReplay??=mountHistoryReplay($('#replay-dialog'));openHistoryReplay(chartInstances[state.active].options);}catch(e){toast(e.message);}},
+    'open-research-templates':()=>{try{openResearchTemplates();}catch(e){toast(e.message);}},
     'refresh-market':()=>void refreshMarket(true),'tv-account':()=>void openTradingViewAccount(),'save-workspace':()=>persist(),'settings':openSettings,'new-workspace':openNewWorkspace,'add-workspace-tab':openNewWorkspace,
     'toggle-right':()=>{workspaceLayout?.togglePanel('ai');},
     'layout-button':()=>{$('#layout-menu').hidden=!$('#layout-menu').hidden;b.setAttribute('aria-expanded',String(!$('#layout-menu').hidden));},
@@ -524,7 +625,7 @@ document.addEventListener('click',e=>{
     'all-drawing-tools':openAllTools,'drawing-objects':()=>chartInstances[state.active]?.openObjectTree(),
     'drawing-help':()=>openUtility('绘图操作','',`<div class="shortcut-list"><div>取消绘制<kbd>Esc</kbd></div><div>线段按 45° 对齐<kbd>按住 Shift</kbd></div><div>临时强磁吸（放置锚点）<kbd>Ctrl / ⌘</kbd></div><div>多选绘图<kbd>Shift + 点击</kbd></div><div>克隆并拖动<kbd>Ctrl / ⌘ + 拖动</kbd></div><div>撤销 / 重做<kbd>⌘Z / ⌘⇧Z</kbd></div><div>删除选中绘图<kbd>Delete</kbd></div></div><p class="utility-copy">双击绘图打开设置。绘图对象面板可选择、锁定、隐藏和删除对象。磁吸支持关闭、弱、强三档。</p>`),
     'toggle-bottom':()=>{workspaceLayout?.togglePanel('bottom');},
-    'apply-comparison':()=>{activeConfig().comparisons=$$('#compare-options input:checked').map(i=>i.value);closeDialog('compare-dialog');dirty();renderCharts();toast(activeConfig().comparisons.length?'已加入折线叠加 · 主图保留蜡烛与价格轴':'已移除所有比较品种');},
+    'apply-comparison':applyComparison,
     'clear-research':resetResearch,'save-research':saveResearch,'retry-research':()=>runResearch(currentQuestion),'start-first-research':()=>runResearch(prompts[0].prompt),
     'settings-save':async()=>{if(await persist())closeDialog('utility-dialog');},'sync-status':()=>openSettings('sync'),'new-note':()=>editNote(),'edit-note':()=>editNote(b.dataset.noteId),
     'reset-layout':()=>{const d=defaults();focusIndex=null;state.global=d.global;state.compare=d.compare;state.workspace='global';state.layout=4;state.active=0;dirty();renderCharts();closeDialog('utility-dialog');toast('已恢复默认图表；笔记保留');},
@@ -536,8 +637,9 @@ document.addEventListener('click',e=>{
 });
 document.addEventListener('click',e=>{if(!e.target.closest('.layout-picker')){$('#layout-menu').hidden=true;$('#layout-button').setAttribute('aria-expanded','false');}});
 $('#symbol-dialog').addEventListener('close',()=>{symbolPicker?.destroy();symbolPicker=null;});
-$('#compare-dialog').addEventListener('close',()=>{comparisonPicker?.destroy();comparisonPicker=null;});
+$('#compare-dialog').addEventListener('close',()=>{comparisonRequest++;comparisonPicker?.destroy();comparisonPicker=null;});
 $('#compare-options').addEventListener('change',updateComparisonCount);
+$('#compare-mode').addEventListener('change',e=>{$('#compare-date').disabled=e.target.value!=='fixed';});
 $('#ai-form').addEventListener('submit',e=>{e.preventDefault();runResearch('统计当前工作区');});
 $('#ai-input').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();if(!$('#send-research').disabled)runResearch(e.target.value);}});
 $$('dialog').forEach(dialog=>dialog.addEventListener('click',e=>{if(e.target===dialog){const r=dialog.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)dialog.close();}}));
@@ -549,7 +651,7 @@ document.addEventListener('keydown',e=>{
 });
 addEventListener('pagehide',()=>persist(true));
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')persist(true);});
-$('#active-source').addEventListener('change',e=>{activeConfig().source=e.target.value;dirty();renderCharts();});
+$('#active-source').addEventListener('change',e=>{const c=activeConfig();c.source=e.target.value;c.fixedComparison=null;dirty();renderCharts();});
 function updateSyncStatus(status){const el=$('#sync-status');if(el)el.textContent=status.error?`${status.pending} 项待传 · ${navigator.onLine===false?'离线':status.error}`:status.busy?'同步中…':status.conflicts?`${status.conflicts} 项冲突`:status.pending?`${status.pending} 项待传`:status.config?'已同步':'仅本机保存';}
 function applyShared(){
   if(!personalSync)return;
@@ -612,10 +714,10 @@ function maybeLoadHistory(index,instance,c){
  if(range&&bars?.length&&range.from<=bars[Math.min(30,bars.length-1)].time){instance.historyGesture=false;void loadChartHistory(index,instance,c);}
 }
 async function loadChartHistory(index,instance,c){
- if(!instance||instance.destroyed||instance.historyBusy)return;instance.historyBusy=true;const button=$(`[data-load-history="${index}"]`);if(button){button.disabled=true;button.textContent='加载历史中…';}
+ if(!instance||instance.destroyed||instance.historyBusy||$('#replay-dialog').open)return;instance.historyBusy=true;const button=$(`[data-load-history="${index}"]`);if(button){button.disabled=true;button.textContent='加载历史中…';}
  try{const data=await loadOlderBars(c.assetId,c.timeframe,{source:c.source||'auto'});if(instance.destroyed)return;
- const overlays=await Promise.all(c.comparisons.map(async id=>{let snapshot=getSnapshot(id,c.timeframe);try{if(snapshot?.bars?.[0]?.time>data.bars[0].time)snapshot=await loadOlderBars(id,c.timeframe,{source:'auto'});}catch{}return {asset:assetById(id),bars:snapshot?.bars||[],sourceData:snapshot};}));
- if(instance.destroyed)return;instance.update({bars:data.bars,sourceData:data,comparisons:overlays});instance.historyStopped=false;if(button)button.textContent=`已补载 ${data.historyAdded} 根 · 继续加载`;
+ const overlays=await Promise.all(c.comparisons.map(async id=>{const source=comparisonSource(c,id);let snapshot=getSnapshot(id,c.timeframe,source);try{if(snapshot?.bars?.[0]?.time>data.bars[0].time)snapshot=await loadOlderBars(id,c.timeframe,{source});}catch{}return {asset:assetById(id),bars:snapshot?.bars||[],sourceData:snapshot};}));
+ if(instance.destroyed)return;if($('#replay-dialog').open){if(button)button.textContent='加载更早历史';return;}instance.update({bars:data.bars,sourceData:data,comparisons:overlays});instance.historyStopped=false;if(button)button.textContent=`已补载 ${data.historyAdded} 根 · 继续加载`;
  }catch(e){instance.historyStopped=true;if(button){button.textContent='历史未补载 · 点击重试';button.title=e.message;}toast(e.message);}finally{instance.historyBusy=false;if(button)button.disabled=false;}
 }
 function installRangeAI(instance,c){

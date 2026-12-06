@@ -5,6 +5,7 @@
  * Supplied market candles use seconds; Vela's public API uses epoch milliseconds.
  */
 import { getChartTheme } from './theme.js';
+import { comparisonIdentity } from './research-workspace.js';
 const VELA_ALIASES = {
   cursor: null, trend: 'trendline', extended: 'extendedline', horizontal: 'hline',
   horizontalRay: 'hray', vertical: 'vline', cross: 'crossline', info: 'infoline',
@@ -45,7 +46,7 @@ export function createCalendarComparisonIndicator() {
       this.ctx.emit({title:series.asset?.symbol||ticker,priceAxisLabel:false,
         series:[{id:'comparison-basis',title:'归一基准',paneId:'',kind:'line',points:this.ctx.bars().map(bar=>({time:bar.time,value:status.bases[0].price})),style:{color:'transparent',width:0},display:{pane:false,priceScale:false,legend:false,dataWindow:false}}],
         priceLines:[Math.min(...values),Math.max(...values)].map((price,index)=>({id:`comparison-extent-${index}`,paneId:'',price:price*status.bases[0].price/100,color:'transparent',width:0}))});
-      this.ctx.pushData({points,color,width:2,barMs:provider.comparisonBarMs(),reportBase:provider.comparisonReference,isEnabled:()=>provider.comparisonState().comparable});
+      this.ctx.pushData({points,color,width:2,barMs:provider.comparisonBarMs(),fixedPrice:Number.isFinite(status.fixedTime)?status.bases[0].price:undefined,reportBase:provider.comparisonReference,isEnabled:()=>provider.comparisonState().comparable});
       this.ctx.setStatus('idle');
     },
   };
@@ -59,13 +60,14 @@ export function createCalendarComparisonLayer() {
       const dpr=coords.dpr||1;ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,canvas.width/dpr,canvas.height/dpr);
       if(!data?.points?.length||data.isEnabled&&!data.isEnabled())return;
       const reference=bars[Math.max(0,Math.floor(coords.visibleLogicalRange().from))];
-      if(!reference||!Number.isFinite(reference.close)||reference.close<=0)return;
-      data.reportBase?.(reference);
+      const referencePrice=data.fixedPrice??reference?.close;
+      if(!Number.isFinite(referencePrice)||referencePrice<=0)return;
+      if(data.fixedPrice===undefined&&reference)data.reportBase?.(reference);
       ctx.save();ctx.beginPath();ctx.rect(0,bounds.top,coords.width,bounds.height);ctx.clip();
       ctx.strokeStyle=data.color;ctx.fillStyle=data.color;ctx.lineWidth=data.width;ctx.lineJoin='round';
       let previous=null;
       for(const point of data.points){
-        const x=coords.timeToX(point.time),y=coords.priceToY(reference.close*point.value/100,scale,bounds);
+        const x=coords.timeToX(point.time),y=coords.priceToY(referencePrice*point.value/100,scale,bounds);
         if(!Number.isFinite(x)||!Number.isFinite(y)){previous=null;continue;}
         // Vela compresses the main market's overnight/weekend gap into one bar
         // spacing. Secondary observations keep their times, but connecting them
@@ -154,8 +156,8 @@ export class ChartSurface {
       providers: { live: () => provider },
       drawings: { clearOnSymbolChange: false },
       // Construct once, then hide its host when another outer card is active.
-      drawingToolbar: true,
-      topbar: this.options.nativeTopbar || { left: ['style', 'indicators'], right: ['undo-redo', 'panels'] },
+      drawingToolbar: !this.options.readOnly,
+      topbar: this.options.readOnly ? false : this.options.nativeTopbar || { left: ['style', 'indicators'], right: ['undo-redo', 'panels'] },
       // The host labels the actual source, timestamp and delay explicitly.
       statusline: false, watermark: false, bottombar: false,
       layoutMode: 'desktop', autofocus: false, symbolMenuFromKey: false,
@@ -163,7 +165,7 @@ export class ChartSurface {
       timeframes: [velaTimeframe(this.options.timeframe)],
     });
     const chart = this.chart;
-    this.analysisTools=globalThis.VelaAnalysis?.installAnalysisData?.(chart,{element:container,source:()=>this.analysisSource(),loadBars:async request=>{
+    if(!this.options.readOnly)this.analysisTools=globalThis.VelaAnalysis?.installAnalysisData?.(chart,{element:container,source:()=>this.analysisSource(),loadBars:async request=>{
       const response=await this.options.loadBars?.(this.options.asset.id,request.preferredTimeframe,{from:request.from,to:request.to,limit:request.maxBars});
       if(!response)throw new Error('数据源暂不可用');
       return {bars:velaBars(response.bars),barMs:intervalMillis(response.timeframe),timeframe:response.timeframe,sourceLabel:response.source?.name,sourceKey:`${response.source?.id||'unavailable'}:${this.options.asset.id}`,volumeKind:response.source?.volumeKind??'unknown',truncated:response.bars[0]?.time*1000>request.from};
@@ -196,7 +198,7 @@ export class ChartSurface {
       this.menuObserver = new MutationObserver(() => this.positionMenus());
       this.menuObserver.observe(container, { childList: true, subtree: true });
     }
-    this.setToolbarVisible(this.options.nativeToolbar !== false);
+    this.setToolbarVisible(!this.options.readOnly && this.options.nativeToolbar !== false);
     this.readyPromise = chart.ready().then(() => {
       if (this.destroyed) return;
       this.initialReady = true;
@@ -216,7 +218,7 @@ export class ChartSurface {
         // A failed optional study must never permanently disable drawing saves.
         this.suppress = false;
       }
-      this.contentTools=globalThis.VelaContent?.installContentTools?.(chart,container.querySelector?.('.vela-cell')||container,{onChange:()=>{this.options.onDrawing?.();this.scheduleStateChange();}});
+      if(!this.options.readOnly)this.contentTools=globalThis.VelaContent?.installContentTools?.(chart,container.querySelector?.('.vela-cell')||container,{onChange:()=>{this.options.onDrawing?.();this.scheduleStateChange();}});
       this.options.onReady?.(this);
     });
   }
@@ -232,15 +234,37 @@ export class ChartSurface {
   }
 
   getComparisonStatus() {
-    const items=[{asset:this.options.asset,bars:this.bars},...(this.options.comparisons||[]).map(item=>this.sources.get(this.symbol(item.asset).slice(5).toLowerCase()))].filter(Boolean);
+    const items=[...this.sources.values()];
     const active=items.length>1,missing=items.filter(item=>!item.bars.length).map(item=>item.asset?.id);
+    const fixed=this.options.fixedComparison;
+    const fixedTime=Number.isFinite(fixed?.time)?fixed.time:null;
+    const fixedValid=fixedTime===null||items.length===fixed.identities?.length&&items.every((item,index)=>fixed.identities[index]===comparisonIdentity(item.asset.id,item.sourceData?.source));
     const common=missing.length?null:{from:Math.max(...items.map(item=>item.bars[0]?.time??Infinity)),to:Math.min(...items.map(item=>item.bars.at(-1)?.time??-Infinity))};
-    const commonRange=common&&common.from<common.to?common:null;
+    const commonRange=common&&(common.from<common.to||fixedTime!==null&&common.from===common.to)?common:null;
     const visibleRange=this.chart?.getVisibleRange()||commonRange;
-    const bases=items.map(item=>{const visible=visibleRange?item.bars.filter(bar=>bar.time>=visibleRange.from&&bar.time<=visibleRange.to):[];const first=visible[0];return {assetId:item.asset?.id,symbol:item.asset?.symbol,time:first?.time??null,price:first?.close??null,count:visible.length,coverage:item.bars.length?{from:item.bars[0].time,to:item.bars.at(-1).time}:null};});
-    const frame=this.comparisonFrame;if(frame&&JSON.stringify(frame.range)===JSON.stringify(visibleRange)&&bases[0])Object.assign(bases[0],{time:frame.time,price:frame.price});
-    let reason=!active?'not-active':!this.comparisonSupported?'comparison-renderer-unavailable':missing.length?'missing-history':!commonRange?'no-common-range':this.comparisonRangeError||(!visibleRange||visibleRange.to<commonRange.from||visibleRange.from>commonRange.to?'outside-common-range':bases.some(base=>!base.count)?'no-observations-in-view':bases.some(base=>!Number.isFinite(base.price)||base.price<=0)?'invalid-baseline':null);
-    return {active,comparable:active&&!reason,reason,commonRange,visibleRange,bases,missing,clipped:Boolean(this.comparisonClipped),timeline:'primary-market-calendar',timeAxisNote:'主图交易时间轴；主图休市区间压缩，其它市场观测仅显示真实点',gapPolicy:'no-forward-fill'};
+    const bases=items.map(item=>{
+      const visible=visibleRange?item.bars.filter(bar=>bar.time>=visibleRange.from&&bar.time<=visibleRange.to):[];
+      const anchor=fixedTime===null?visible[0]:fixedValid?item.bars.find(bar=>bar.time===fixedTime):null;
+      const last=visible.at(-1);
+      return {assetId:item.asset?.id,symbol:item.asset?.symbol,time:anchor?.time??null,price:anchor?.close??null,count:visible.length,
+        value:anchor?.close>0&&last?100*last.close/anchor.close:null,valueTime:last?.time??null,
+        coverage:item.bars.length?{from:item.bars[0].time,to:item.bars.at(-1).time}:null};
+    });
+    const frame=this.comparisonFrame;if(fixedTime===null&&frame&&JSON.stringify(frame.range)===JSON.stringify(visibleRange)&&bases[0])Object.assign(bases[0],{time:frame.time,price:frame.price});
+    const invalidBase=bases.some(base=>!Number.isFinite(base.price)||base.price<=0);
+    let reason=null;
+    if(!active)reason='not-active';
+    else if(!this.comparisonSupported)reason='comparison-renderer-unavailable';
+    else if(missing.length)reason='missing-history';
+    else if(fixedTime!==null) {
+      if(invalidBase)reason='fixed-baseline-unavailable';
+      else if(!bases[0].count)reason='no-observations-in-view';
+    } else if(!commonRange)reason='no-common-range';
+    else if(this.comparisonRangeError)reason=this.comparisonRangeError;
+    else if(!visibleRange||visibleRange.to<commonRange.from||visibleRange.from>commonRange.to)reason='outside-common-range';
+    else if(bases.some(base=>!base.count))reason='no-observations-in-view';
+    else if(invalidBase)reason='invalid-baseline';
+    return {active,comparable:active&&!reason,reason,commonRange,visibleRange,bases,missing,fixedTime,clipped:Boolean(this.comparisonClipped),timeline:'primary-market-calendar',timeAxisNote:'主图交易时间轴；主图休市区间压缩，其它市场观测仅显示真实点',gapPolicy:'no-forward-fill'};
   }
   notifyComparison(){const status=this.getComparisonStatus(),key=JSON.stringify(status);if(key!==this.lastComparisonStatus){this.lastComparisonStatus=key;this.options.onComparisonChange?.(status);}return status;}
   syncComparisonScale(){const status=this.getComparisonStatus();if(!this.chart.renderer.get('scaleMode'))this.chart.renderer.set('scaleMode','price');return status;}
@@ -263,9 +287,9 @@ export class ChartSurface {
     const comparisonsChanged=options.comparisons!==undefined&&composition(options.comparisons)!==composition(previous.comparisons);
     if(comparisonsChanged)this.comparisonHasFramed=false;
     const marketChanged = options.bars !== undefined && options.bars !== previous.bars || options.asset && this.symbol(options.asset) !== this.symbol(previous.asset) || options.timeframe !== undefined && options.timeframe !== previous.timeframe;
-    const studiesChanged = marketChanged || options.comparisons !== undefined || options.showMA !== undefined || options.mode !== undefined;
+    const studiesChanged = marketChanged || options.comparisons !== undefined || options.showMA !== undefined || options.mode !== undefined || options.fixedComparison !== undefined;
     this.options = { ...previous, ...options };
-    if (marketChanged || options.comparisons !== undefined) this.refreshSources();
+    if (marketChanged || options.comparisons !== undefined || options.sourceData !== undefined) this.refreshSources();
     this.applyDrawingOptions(options);
     if (options.nativeToolbar !== undefined) this.setToolbarVisible(options.nativeToolbar);
     if (options.mode !== undefined) this.chart.renderer.set('priceStyle', 'candles');
@@ -381,6 +405,13 @@ export class ChartSurface {
     if (!this.initialReady) this.pendingNativeState = velaClone(state);
     else this.restoreNativeState(state);
     return this.readyPromise;
+  }
+  applyTemplateIndicators(indicators) {
+    const snapshot=this.getNativeState();
+    snapshot.workspace.charts[0].indicators=velaClone(indicators);
+    this.restoreNativeState(snapshot);
+    this.workspace.active.history.silently(()=>this.applyStudies());
+    this.scheduleStateChange();
   }
   restoreNativeState(saved) {
     const rebound=this.analysisTools?this.analysisTools.rebindDocument(saved):saved;

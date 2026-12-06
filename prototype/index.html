@@ -39,6 +39,7 @@
         <button class="symbol-picker" id="open-symbol"><span data-icon="search"></span><strong id="active-symbol">SPX</strong><span data-icon="chevron"></span></button>
         <select id="active-source" aria-label="当前图表数据源"><option value="auto">自动来源</option><option value="tradingview">TradingView</option><option value="yahoo">Yahoo</option><option value="binance">Binance</option><option value="eastmoney">Eastmoney</option></select><div class="toolbar-separator"></div><div class="intervals" aria-label="图表周期"><button data-timeframe="1m">1m</button><button data-timeframe="5m">5m</button><button data-timeframe="15m">15m</button><button data-timeframe="30m">30m</button><button data-timeframe="1h" class="active">1H</button><button data-timeframe="4h">4H</button><button data-timeframe="1d">1D</button><button data-timeframe="1w">1W</button></div>
         <div class="toolbar-separator"></div><button class="toolbar-button" id="open-comparison"><span data-icon="pluscircle"></span><span>叠加比较</span></button><button class="toolbar-button" id="indicator-toggle" aria-pressed="false"><span data-icon="indicator"></span><span>均线</span></button>
+        <button class="toolbar-button" id="open-replay">复盘</button><button class="toolbar-button" id="open-research-templates">研究模板</button>
         <div class="toolbar-spacer"></div><button class="toolbar-button sync-button active" id="sync-toggle" aria-pressed="true" title="同步各图十字光标"><span data-icon="link"></span><span>光标同步</span></button><div class="layout-picker"><button class="toolbar-button" id="layout-button" aria-expanded="false"><span data-icon="grid"></span><span id="layout-label">四图</span><span data-icon="chevron"></span></button><div class="popover layout-menu" id="layout-menu" hidden><button data-layout="1"><span data-icon="square"></span>单图聚焦</button><button data-layout="2"><span data-icon="columns"></span>双图并列</button><button data-layout="4"><span data-icon="grid"></span>四图工作台</button></div></div>
       </div>
       <div class="main-workspace">
@@ -63,7 +64,30 @@
     </main>
   </div>
   <dialog id="symbol-dialog" class="modal"><div class="modal-heading"><div><span class="eyebrow">MARKETS</span><h2 id="symbol-dialog-title">选择市场</h2></div><button class="icon-button" data-close="symbol-dialog" aria-label="关闭" data-icon="close"></button></div><div id="symbol-search-panel"></div><details class="symbol-manual"><summary>按完整行情代码添加</summary><div id="symbol-add-code"></div></details><div class="modal-foot">数据来源与延迟见各图状态栏。</div></dialog>
-  <dialog id="compare-dialog" class="modal"><div class="modal-heading"><div><span class="eyebrow">COMPARE MARKETS</span><h2>叠加比较</h2></div><button class="icon-button" data-close="compare-dialog" aria-label="关闭" data-icon="close"></button></div><p class="dialog-description">主图保持蜡烛和价格轴；叠加线按各自可见首点的相对变化缩放。右轴仍是主图价格，不是叠加品种的原始价格。可搜索名称或部分代码，选择数据源中的其他品种。</p><div class="compare-base" id="compare-base"></div><div id="compare-search-panel"></div><details class="symbol-manual"><summary>按完整行情代码添加</summary><div id="compare-add-symbol"></div></details><div id="compare-options"></div><div class="dialog-actions"><span id="comparison-count"></span><button class="primary-button" id="apply-comparison">应用到当前图表</button></div></dialog>
+  <dialog id="compare-dialog" class="modal" aria-labelledby="compare-title">
+    <div class="modal-heading"><h2 id="compare-title">叠加比较</h2><button class="icon-button" data-close="compare-dialog" aria-label="关闭" data-icon="close"></button></div>
+    <p class="dialog-description">右轴显示主图价格。定基模式在图例显示以所选时点为 100 的数值。</p>
+    <div class="compare-base" id="compare-base"></div>
+    <div class="research-controls">
+      <label for="compare-mode">比较基准</label><select class="field-input" id="compare-mode"><option value="visible">可见起点</option><option value="fixed">指定日期定基 100</option></select>
+      <label for="compare-date">日期（北京时间）</label><input class="field-input" id="compare-date" type="date" disabled>
+    </div>
+    <div id="compare-search-panel"></div><details class="symbol-manual"><summary>按完整行情代码添加</summary><div id="compare-add-symbol"></div></details><div id="compare-options"></div>
+    <p id="compare-error" role="status"></p>
+    <div class="dialog-actions"><span id="comparison-count"></span><button class="primary-button" id="apply-comparison">应用到当前图表</button></div>
+  </dialog>
+  <dialog id="replay-dialog" class="modal research-replay" aria-labelledby="replay-title">
+    <div class="modal-heading"><h2 id="replay-title">历史复盘</h2><button class="secondary-button" data-close="replay-dialog">退出复盘</button></div>
+    <div class="research-controls">
+      <label for="replay-date">起始日期（北京时间）</label><input class="field-input" id="replay-date" type="date" required>
+      <button class="secondary-button" id="replay-start">定位</button><button class="secondary-button" id="replay-step">下一根</button><button class="primary-button" id="replay-play">播放</button>
+      <label for="replay-speed">速度</label><select class="field-input" id="replay-speed"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option></select>
+    </div>
+    <p id="replay-status" role="status"></p>
+    <div id="replay-chart" class="chart-surface" aria-label="复盘图"></div>
+    <ul id="replay-statistics" aria-label="已完成 K 线统计"></ul>
+    <p class="dialog-description">仅使用已加载的历史。到达下一根的开盘时间后，才显示上一根的完整数据。末根留待确认。</p>
+  </dialog>
   <dialog id="utility-dialog" class="modal"><div class="modal-heading"><div><span class="eyebrow" id="utility-eyebrow">WORKSPACE</span><h2 id="utility-title">工作台</h2></div><button class="icon-button" data-close="utility-dialog" aria-label="关闭" data-icon="close"></button></div><div id="utility-content"></div></dialog>
   <div class="toast" role="status" aria-live="polite" id="toast" hidden></div>
   <script src="./vendor/vela.global.min.js"></script>

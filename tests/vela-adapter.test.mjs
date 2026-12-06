@@ -9,6 +9,7 @@ import { registerExtraDrawingTools } from '../prototype/vela-extra-tools.js';
 import { registerContentTools } from '../prototype/vela-content-tools.js';
 import { registerAnalysisTools } from '../prototype/vela-analysis-tools.js';
 import { registerAlertTool } from '../prototype/vela-alert-tool.js';
+import { comparisonIdentity, comparisonSource } from '../prototype/research-workspace.js';
 
 registerExtraDrawingTools(); registerContentTools(); registerAnalysisTools(); registerAlertTool();
 
@@ -204,6 +205,48 @@ test('regular data refresh preserves user viewport and adding comparisons preser
   surface.destroy();
 });
 
+test('fixed comparison keeps 100 as the original anchor and rejects a provider fallback',async()=>{
+  const makeBars=(times,closes)=>calendarBars(times).map((bar,index)=>({
+    ...bar,open:closes[index],high:closes[index]+1,low:closes[index]-1,close:closes[index],
+  }));
+  const primarySource={id:'yahoo',symbol:'^GSPC'},secondarySource={id:'yahoo',symbol:'GC=F'};
+  const bars=makeBars([0,1,2],[100,110,112]);
+  const comparison={asset:{id:'gold',symbol:'GOLD'},bars:makeBars([0,1],[200,210]),sourceData:{source:secondarySource}};
+  const fixedComparison={time:calendarTime(0),identities:[comparisonIdentity('spx',primarySource),comparisonIdentity('gold',secondarySource)]};
+  const {surface}=make({bars,sourceData:{source:primarySource},comparisons:[comparison],fixedComparison});
+  await surface.ready();
+  surface.chart.setVisibleRange({from:calendarTime(1),to:calendarTime(1)});
+  const status=surface.getComparisonStatus();
+  assert.equal(status.comparable,true);
+  assert.deepEqual(status.bases.map(base=>[base.time,base.value]),[[calendarTime(0),110],[calendarTime(0),105]]);
+  let payload;
+  const indicator=createCalendarComparisonIndicator();
+  indicator.start({data:surface.chart.data,bars:()=>surface.bars,emit(){},setStatus(){},pushData:value=>payload=value},{symbol:'live:gold'});
+  assert.equal(payload.fixedPrice,100);
+  assert.deepEqual(payload.points,[{time:calendarTime(1),value:105}]);
+  surface.chart.setVisibleRange({from:calendarTime(2),to:calendarTime(2)});indicator.onViewport();
+  assert.equal(surface.getComparisonStatus().bases[1].value,null);
+  assert.equal(payload,null,'no fabricated observation in a frame missing in the comparison history');
+  const switched={...comparison,sourceData:{source:{id:'tradingview',symbol:'GC=F'}}};
+  surface.update({comparisons:[switched]});
+  assert.equal(surface.getComparisonStatus().reason,'fixed-baseline-unavailable');
+  indicator.stop();surface.destroy();
+});
+
+test('applying template indicators preserves drawings, viewport and native indication inputs', async () => {
+  const {surface}=make({comparisons:threeMarkets()});await surface.ready();
+  const range={from:calendarTime(21),to:calendarTime(34)};
+  surface.chart.setVisibleRange(range);
+  surface.chart.drawings.add('trendline',{anchors:[{time:calendarTime(22),price:100},{time:calendarTime(25),price:110}]});
+  const prior=surface.getDrawings();
+  surface.applyTemplateIndicators({manifest:[],natives:[{type:'rsi',inputs:{length:9,source:'High',color:'#123456'}}]});
+  assert.equal(surface.chart.indicators().filter(handle=>handle.nativeType==='host-calendar-compare').length,2);
+  assert.deepEqual(surface.chart.indicators().find(handle=>handle.nativeType==='rsi').inputValues(),{length:9,source:'High',color:'#123456'});
+  assert.deepEqual(surface.getDrawings(),prior);
+  assert.deepEqual(surface.chart.getVisibleRange(),range);
+  surface.destroy();
+});
+
 test('empty or disjoint histories never render a misleading percentage comparison',async()=>{
   const disjoint={asset:{id:'gold',symbol:'XAUUSD'},bars:calendarBars([100,101,102],2000)};
   const {surface}=make({comparisons:[disjoint]});await surface.ready();
@@ -348,7 +391,7 @@ test('app rebuild captures stable persistence keys and preserves native state / 
   }
   const state = { workspace: 'global', active: 0, layout: 1, sync: false, global: [{ assetId: 'spx', timeframe: '1h', source: 'tradingview', comparisons: [], showMA: false }], compare: [{ assetId: 'gold', timeframe: '1h', comparisons: [], showMA: false }], drawings: {}, nativeStates: {} };
   const snapshot = { bars: [], source: { id: 'tradingview', volumeKind: null } };
-  const context = vm.createContext({ state, personalSync:null, updateCardFeed(){}, drawingScope:(asset,tf,source)=>`${asset}:${tf}:${source}`, supportedTimeframes:()=>['1h'], chartInstances: [], ChartSurface: Surface, visibleIndices: () => [0], configs: () => state[state.workspace], drawingKey: index => `${state.workspace}:${index}:${state[state.workspace][index].assetId}:1h`, $: node, cardMarkup: () => '', assetById: id => ({ id, name: id }), getBars: () => snapshot.bars, getSnapshot: () => snapshot, loadProviderBars: (...args) => providerRequests.push(args), loadChartData: (...args) => loadedCards.push(args), installChartAlerts() {}, tool: 'cursor', magnet: false, focusIndex: null, workspaceLayout: null, dirty: () => dirtyCalls++, updateControls() {}, updateRangeControls() {}, updateNativeToolbar() {}, selectChart() {}, TOOL_CATALOG: [] });
+  const context = vm.createContext({ state, personalSync:null, pendingTemplateIndicators:null, comparisonSource, comparisonData:()=>[], updateCardFeed(){}, drawingScope:(asset,tf,source)=>`${asset}:${tf}:${source}`, supportedTimeframes:()=>['1h'], chartInstances: [], ChartSurface: Surface, visibleIndices: () => [0], configs: () => state[state.workspace], drawingKey: index => `${state.workspace}:${index}:${state[state.workspace][index].assetId}:1h`, $: node, cardMarkup: () => '', assetById: id => ({ id, name: id }), getBars: () => snapshot.bars, getSnapshot: () => snapshot, loadProviderBars: (...args) => providerRequests.push(args), loadChartData: (...args) => loadedCards.push(args), installChartAlerts() {}, tool: 'cursor', magnet: false, focusIndex: null, workspaceLayout: null, dirty: () => dirtyCalls++, updateControls() {}, updateRangeControls() {}, updateNativeToolbar() {}, selectChart() {}, TOOL_CATALOG: [] });
   const render = vm.runInContext(`(${functionSource})`, context);
   render();
   assert.deepEqual(created[0].visibleCalls, ['all']);
@@ -359,6 +402,9 @@ test('app rebuild captures stable persistence keys and preserves native state / 
   created[0].options.loadBars('gold', '1', { limit: 100 });
   assert.equal(providerRequests[0][3], 'tradingview', 'main symbol retains selected provider');
   assert.equal(providerRequests[1][3], 'auto', 'comparison symbols use independent provider selection');
+  state.global[0].comparisonSources={gold:'yahoo'};
+  created[0].options.loadBars('gold', '1', { limit: 100 });
+  assert.equal(providerRequests[2][3], 'yahoo', 'explicit comparison source must survive downstream requests');
   const arc = { id: 'arc-1', type: 'arc', anchors: [{ time: 100, price: 1 }, { time: 200, price: 2 }, { time: 300, price: 1 }] };
   created[0].snapshot.workspace.charts[0].drawings = { version: 1, drawings: [arc] };
   created[0].snapshot.workspace.charts[0].rendererConfig = { priceStyle: 'area' };
